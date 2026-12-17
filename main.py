@@ -15,4 +15,10 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 import agent  # noqa: E402
 
 if __name__ == "__main__":
-    agent.main()
+    args = sys.argv[1:]
+    if any(a in args for a in ("--devices", "--once", "--console")):
+        agent.main()
+    else:
+        import gui  # noqa: E402
+
+        gui.run_gui(args)

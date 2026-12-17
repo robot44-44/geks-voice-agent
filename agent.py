@@ -4,6 +4,7 @@
 Запуск:  .venv\\Scripts\\python.exe agent.py
 Флаги:   --devices | --onboard | --once | --no-tray
 """
+import queue
 import re
 import sys
 import threading
@@ -26,10 +27,22 @@ import voice_id
 log_path = config.LOGS_DIR / "agent.log"
 current_game_file = config.ROOT / "current_game.txt"
 
+# Обмен с графическим интерфейсом
+events = queue.Queue()          # agent -> GUI: ("log"|"user"|"assistant"|"state", value)
+ui_commands = queue.Queue()     # GUI -> agent: команды или текст
+state = "idle"                 # idle | listening | thinking | acting | speaking
+
+
+def set_state(value: str):
+    global state
+    state = value
+    events.put(("state", value))
+
 
 def log(msg: str):
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
+    events.put(("log", line))
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(line + "\n")
 
@@ -37,8 +50,28 @@ def log(msg: str):
 def say(text: str, mic=None):
     if mic is not None:
         mic.set_enabled(False)
-    log("Гекс: " + str(text)[:300])
-    speaker.speak(str(text))
+    text = str(text)
+    events.put(("assistant", text))
+    log("Гекс: " + text[:300])
+    set_state("speaking")
+    speaker.speak(text)
+    set_state("idle")
+
+
+def parse_ui(text: str):
+    """Команды, пришедшие из кнопок/поля ввода GUI (без wake word)."""
+    t = normalized(text)
+    if re.search(r"\b(стоп|хватит|верни)\b", t):
+        return ("stop", "")
+    if re.search(r"\b(игра|называется|это)\b", t):
+        name = re.sub(r"^(?:игра|называется|название|это)\s+", "", t).strip()
+        if name:
+            return ("learn", name)
+    if re.search(r"\b(ходи|подмени|сделай ход|играй|давай)\b", t):
+        return ("action", t)
+    if re.search(r"\b(посоветуй|подскажи|совет|как лучше|что делать)\b", t):
+        return ("advice", t)
+    return ("chat", text)  # всё остальное — обычный разговор
 
 
 def stop_requested() -> bool:
@@ -101,10 +134,11 @@ def parse_command(text: str):
         return ("advice", cmd)
     if re.search(r"\b(привет|здравствуй|как дела|ты тут)\b", cmd) or not cmd:
         return ("hello", "")
-    return ("unknown", cmd)
+    return ("chat", cmd)
 
 
 def do_turn(hint: str, mic=None):
+    set_state("acting")
     rules = search.get_rules(current_game()) if current_game() else ""
     img = actions.screenshot()
     sent_size = brain.encode_image(img)[1]
@@ -168,12 +202,40 @@ def do_turn(hint: str, mic=None):
 
 
 def give_advice(question: str, mic=None):
+    set_state("thinking")
     rules = search.get_rules(current_game()) if current_game() else ""
     try:
         answer = brain.advice(actions.screenshot(), rules, question)
     except Exception as exc:
         answer = f"Не смог посмотреть экран: {exc}"
     say(answer, mic)
+
+
+QUICK_REPLIES = {
+    "привет": "Привет. Я на связи — скажи, если понадобится ход или совет.",
+    "здравствуй": "Здравствуй. Гекс слушает.",
+    "как дела": "Всё в порядке, работаю локально и никуда не ухожу. А у тебя как?",
+    "спасибо": "Пожалуйста. Рад помочь.",
+    "молодец": "Стараюсь. Старайся и ты — тогда у нас получится командная работа.",
+    "пока": "До связи. Позовёшь — вернусь.",
+    "кто ты": "Я Гекс, локальный помощник по пошаговым стратегиям. Смотрю экран, советую и могу подменить в ходе.",
+    "как тебя зовут": "Гекс. Коротко и запоминается.",
+    "шутка": "Почему пешка пошла в бар? Она думала, что она ферзь.",
+}
+
+
+def chat_reply(message: str, mic=None):
+    t = normalized(message)
+    for key, answer in QUICK_REPLIES.items():
+        if key in t:
+            say(answer, mic)
+            return
+    set_state("thinking")
+    try:
+        answer = brain.chat(message)
+    except Exception as exc:
+        answer = f"Кажется, я немного задумался: {exc}"
+    say(answer or "Я здесь.", mic)
 
 
 def learn_game(name: str, mic=None):
@@ -256,24 +318,49 @@ def main():
     say("Гекс на связи.", mic)
 
     while not stop_requested():
-        mic.set_enabled(True)
-        data = mic.utterance()
+        # Команды из GUI имеют приоритет над микрофоном
+        from_ui = False
+        text = ""
+        while not ui_commands.empty():
+            item = ui_commands.get()
+            if item == "mic_toggle":
+                mic.set_enabled(not mic.enabled)
+                events.put(("mic", mic.enabled))
+                continue
+            if item == "exit":
+                config.STOP_FLAG.touch()
+                break
+            text = str(item)
+            from_ui = True
+            break
+
         if stop_requested():
             break
-        if data is None:
-            continue
 
-        mic.set_enabled(False)
-        text = stt.transcribe(data)
-        if not text:
-            continue
-        log(f"Распознано: {text}")
+        if not from_ui:
+            set_state("listening")
+            mic.set_enabled(True)
+            data = mic.utterance()
+            if stop_requested():
+                break
+            if data is None:
+                continue
 
-        if config.VOICE_CHECK and voice_id.has_profile() and not voice_id.verify(data):
-            log("Посторонний голос — игнорирую")
-            continue
+            mic.set_enabled(False)
+            set_state("thinking")
+            text = stt.transcribe(data)
+            if not text:
+                continue
+            events.put(("user", text))
+            log(f"Распознано: {text}")
 
-        command, payload = parse_command(text) or (None, "")
+            if config.VOICE_CHECK and voice_id.has_profile() and not voice_id.verify(data):
+                log("Посторонний голос — игнорирую")
+                continue
+        else:
+            events.put(("user", text))
+
+        command, payload = parse_command(text) or (parse_ui(text) if from_ui else (None, ""))
         if command is None:
             continue
 
@@ -287,6 +374,8 @@ def main():
                 learn_game(payload, mic)
             elif command == "hello":
                 say("Я здесь. Скажи: Гекс, подмени — и я сделаю ход.", mic)
+            elif command == "chat":
+                chat_reply(payload, mic)
             elif command == "stop":
                 clear_stop()
                 say("Возвращаю управление.", mic)
