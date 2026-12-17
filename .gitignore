@@ -8,6 +8,7 @@ __pycache__/
 models/
 
 # Личные данные и артефакты
+.token
 voice_ref.npy
 stop.flag
 current_game.txt
