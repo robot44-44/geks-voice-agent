@@ -1,6 +1,11 @@
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    # В собранном .exe всё хранится рядом с исполняемым файлом
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent
 
 # --- Обращение к ассистенту ---
 NAME = "Гекс"
